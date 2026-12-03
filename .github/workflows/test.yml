@@ -53,6 +53,16 @@ jobs:
           New-RandomFile "$r\folder\sub dir\b.bin" 12000000
           New-RandomFile "$r\single file.bin" 2000000
 
+      - name: Debug smoke
+        continue-on-error: true
+        run: |
+          "--- -File missing path"
+          & $env:PS_EXE -NoProfile -ExecutionPolicy Bypass -File .\transferit-up.ps1 C:\nope -NoClipboard; "exit=$LASTEXITCODE"
+          "--- -Command missing path"
+          & $env:PS_EXE -NoProfile -ExecutionPolicy Bypass -Command "& .\transferit-up.ps1 C:\nope -NoClipboard; 'exit=' + `$LASTEXITCODE"
+          "--- -File traced"
+          & $env:PS_EXE -NoProfile -ExecutionPolicy Bypass -Command "Set-PSDebug -Trace 1; & .\transferit-up.ps1 C:\nope -NoClipboard" 2>&1 | Select-Object -First 80
+
       - name: Offline test against mock server (decrypt + verify every byte)
         run: |
           $data = "$env:RUNNER_TEMP\mock data\My Show"

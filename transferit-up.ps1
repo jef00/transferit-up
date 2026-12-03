@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Upload files/folders to transfer.it from the command line — no installs, pure PowerShell + built-in .NET.
+    Upload files/folders to transfer.it from the command line - no installs, pure PowerShell + built-in .NET.
 
 .DESCRIPTION
     Talks to transfer.it's MEGA backend directly (anonymous ephemeral session, end-to-end encrypted
@@ -209,14 +209,26 @@ namespace TransferIt
                 ulKey[4], ulKey[5], acc[0] ^ acc[1], acc[2] ^ acc[3] };
         }
 
-        // PBKDF2-SHA256, 100k iterations, salt = last 6 bytes of xh x3 (transferit.js createPassword)
+        // PBKDF2-SHA256, 100k iterations, salt = last 6 bytes of xh x3 (transferit.js createPassword).
+        // Hand-rolled on HMACSHA256: the Rfc2898DeriveBytes ctors are compile errors on newer .NET (SYSLIB0060)
+        // and the static Pbkdf2 method doesn't exist on .NET Framework.
         public static string DerivePassword(string xh, string password)
         {
             var x = UnB64(xh);
-            var salt = new byte[18];
+            var salt = new byte[22];
             for (int i = 0; i < 3; i++) Buffer.BlockCopy(x, x.Length - 6, salt, i * 6, 6);
-            using (var kdf = new Rfc2898DeriveBytes(Encoding.UTF8.GetBytes(password.Trim()), salt, 100000, HashAlgorithmName.SHA256))
-                return B64(kdf.GetBytes(32));
+            salt[21] = 1; // block index INT(1), big-endian; SHA-256 output = 32 bytes = exactly one block
+            using (var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(password.Trim())))
+            {
+                var u = hmac.ComputeHash(salt);
+                var t = (byte[])u.Clone();
+                for (int i = 1; i < 100000; i++)
+                {
+                    u = hmac.ComputeHash(u);
+                    for (int j = 0; j < 32; j++) t[j] ^= u[j];
+                }
+                return B64(t);
+            }
         }
     }
 
