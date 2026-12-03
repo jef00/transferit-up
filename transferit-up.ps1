@@ -236,7 +236,7 @@ namespace TransferIt
     {
         const int OneMB = 1048576;
         readonly string url, path; readonly uint[] ulKey; readonly uint fileno; readonly int concurrency;
-        public long Size; public long BytesAcked; public byte[] Token; public List<uint[]> Macs; public string Error;
+        public long Size; public long BytesAcked; public long BytesSent; public int[] MsgTypes = new int[256]; public byte[] Token; public List<uint[]> Macs; public string Error;
         readonly Queue<long[]> queue = new Queue<long[]>();
         readonly Dictionary<long, long> lengths = new Dictionary<long, long>();
         readonly SortedDictionary<long, uint[]> macs = new SortedDictionary<long, uint[]>();
@@ -314,6 +314,7 @@ namespace TransferIt
                         BitConverter.GetBytes(crc).CopyTo(header, 16);
                         await ws.SendAsync(new ArraySegment<byte>(header), WebSocketMessageType.Binary, true, cts.Token);
                         if (len > 0) await ws.SendAsync(new ArraySegment<byte>(ct), WebSocketMessageType.Binary, true, cts.Token);
+                        Interlocked.Add(ref BytesSent, len);
                     }
                     await Task.WhenAny(done.Task, Task.Delay(120000));
                 }
@@ -349,6 +350,7 @@ namespace TransferIt
             if (Core.Crc32(m, 0, bl, 0) != BitConverter.ToUInt32(m, bl)) { Fail("CRC mismatch on server message"); return; }
             if (bl < 14) return;
             int type = (sbyte)m[12];
+            Interlocked.Increment(ref MsgTypes[type + 128]);
             long pos = (long)BitConverter.ToUInt64(m, 4);
             if (type < 0) { Fail("server signalled upload error type=" + type); return; }
             if (type == 1 || type == 7)
@@ -423,6 +425,20 @@ namespace TransferIt
         $script:Sid = $res.tsid
     }
 
+    function Write-ProgressLine($name, [long]$sent, [long]$acked, [long]$total, [double]$secs, [bool]$inline) {
+        $frac = if ($total) { [math]::Min(1, $sent / $total) } else { 1 }
+        $mbs = if ($secs -gt 0) { $sent / 1MB / $secs } else { 0 }
+        $eta = if ($mbs -gt 0 -and $frac -lt 1) { [TimeSpan]::FromSeconds([int](($total - $sent) / 1MB / $mbs)).ToString() } else { '--:--:--' }
+        $width = 25
+        $bar = ('#' * [int]($frac * $width)).PadRight($width, '-')
+        $line = "  [{0}] {1,3}%  {2:N1}/{3:N1} MB  {4:N1} MB/s  ETA {5}" -f $bar, [int]($frac * 100), ($sent / 1MB), ($total / 1MB), $mbs, $eta
+        if ($inline) {
+            $max = [Console]::WindowWidth - 1
+            if ($line.Length -gt $max) { $line = $line.Substring(0, $max) }
+            Write-Host ("`r" + $line.PadRight($max)) -NoNewline
+        } else { Write-Host $line }
+    }
+
     function ConvertTo-AttrJson($obj) { ConvertTo-Json -InputObject $obj -Compress }
 
     $allPaths = [System.Collections.Generic.List[string]]::new()
@@ -493,12 +509,18 @@ end {
                 $fileno++
                 $up = New-Object TransferIt.Uploader ("$($script:WsScheme)://$($pool[0])/$($pool[1])"), $f.FullName, $ulKey, ([uint32]$fileno), $Concurrency
                 $task = $up.Start()
+                $interactive = -not [Console]::IsOutputRedirected
+                $lastPrint = [datetime]::MinValue
                 while (-not $task.IsCompleted) {
-                    $sent = $doneBytes + $up.BytesAcked
-                    $pct = if ($totalBytes) { [math]::Min(100, [int](100 * $sent / $totalBytes)) } else { 100 }
-                    $mbs = if ($sw.Elapsed.TotalSeconds -gt 0) { $sent / 1MB / $sw.Elapsed.TotalSeconds } else { 0 }
-                    Write-Progress -Activity "transfer.it: $($item.Name)" -Status ("{0}  {1:N1}/{2:N1} MB  {3:N1} MB/s" -f $f.Name, ($sent / 1MB), ($totalBytes / 1MB), $mbs) -PercentComplete $pct
                     Start-Sleep -Milliseconds 250
+                    if (-not $interactive -and ([datetime]::Now - $lastPrint).TotalSeconds -lt 10) { continue }
+                    $lastPrint = [datetime]::Now
+                    Write-ProgressLine $f.Name ($doneBytes + $up.BytesSent) ($doneBytes + $up.BytesAcked) $totalBytes $sw.Elapsed.TotalSeconds $interactive
+                }
+                if ($interactive) { Write-Host ("`r" + (' ' * ([Console]::WindowWidth - 1)) + "`r") -NoNewline }
+                if ($env:TRANSFERIT_DEBUG) {
+                    $types = for ($i = 0; $i -lt 256; $i++) { if ($up.MsgTypes[$i]) { "type$($i - 128)=$($up.MsgTypes[$i])" } }
+                    Write-Host "[debug] $($f.Name): sent=$($up.BytesSent) acked=$($up.BytesAcked) server msgs: $($types -join ' ')"
                 }
                 if ($task.IsFaulted) { throw "upload of $($f.Name) failed: $($task.Exception.GetBaseException().Message)" }
 
@@ -511,7 +533,6 @@ end {
                 $null = Invoke-Mega @{ a = 'xp'; t = $dirHandles[$relParent]; n = @(@{ t = 0; h = $C::B64($up.Token); a = $C::B64($C::EncryptAttr((ConvertTo-AttrJson @{ n = $f.Name }), $fileKey)); k = $C::B64($C::A32ToBytes($fileKey)) }) }
                 $doneBytes += $f.Length
             }
-            Write-Progress -Activity "transfer.it: $($item.Name)" -Completed
 
             # transfer attributes
             if ($Message -or $Password -or $Sender -or $expirySeconds -or $MaxDownloads -or $NotifyExpiry) {
@@ -532,7 +553,7 @@ end {
             $secs = [math]::Max(0.1, $sw.Elapsed.TotalSeconds)
             Write-Host ("{0} -> {1}   ({2:N1}s, {3:N1} MB/s)" -f $item.Name, $url, $secs, ($totalBytes / 1MB / $secs)) -ForegroundColor Green
         } catch {
-            Write-Progress -Activity "transfer.it" -Completed
+            if (-not [Console]::IsOutputRedirected) { Write-Host '' }
             Write-Warning "Upload failed for $($item.Name): $($_.Exception.Message)"
             $failed++
         }
