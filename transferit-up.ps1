@@ -426,7 +426,7 @@ namespace TransferIt
     }
 
     function Write-ProgressLine($name, [long]$sent, [long]$acked, [long]$total, [double]$secs, [bool]$inline) {
-        $frac = if ($total) { [math]::Min(1, $sent / $total) } else { 1 }
+        $frac = if ($total) { [math]::Min(1.0, [double]$sent / $total) } else { 1 }
         $mbs = if ($secs -gt 0) { $sent / 1MB / $secs } else { 0 }
         $eta = if ($mbs -gt 0 -and $frac -lt 1) { [TimeSpan]::FromSeconds([int](($total - $sent) / 1MB / $mbs)).ToString() } else { '--:--:--' }
         $width = 25
