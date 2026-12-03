@@ -433,6 +433,9 @@ process {
 }
 
 end {
+    # 'powershell.exe -File' with redirected stdin feeds the (empty) stdin as pipeline input, so the
+    # process block never runs; fall back to the bound -Path in that case.
+    if ($allPaths.Count -eq 0 -and $Path) { $allPaths.AddRange([string[]]$Path) }
     $links = [System.Collections.Generic.List[string]]::new()
     $failed = 0
     $fileno = 0
