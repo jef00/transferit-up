@@ -1,0 +1,102 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    name: ${{ matrix.shell }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]   # powershell = Windows PowerShell 5.1
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PS_EXE: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install test tools (only for the test harness, not the script)
+        run: python -m pip install "transferit-py[cli]" aiohttp
+
+      - name: Version info
+        run: |
+          & $env:PS_EXE -NoProfile -Command '"PowerShell " + $PSVersionTable.PSVersion + " (" + $PSVersionTable.PSEdition + ")"; ".NET " + [Environment]::Version; (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full" -ErrorAction SilentlyContinue).Release'
+
+      - name: Create test data
+        run: |
+          function New-RandomFile($p, [long]$size) {
+            New-Item -ItemType Directory -Force (Split-Path $p) | Out-Null
+            $b = New-Object byte[] $size
+            if ($size) { [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b) }
+            [IO.File]::WriteAllBytes($p, $b)
+          }
+          $m = "$env:RUNNER_TEMP\mock data\My Show"
+          New-RandomFile "$m\readme.txt" 3
+          New-RandomFile "$m\S01\ep 1.mkv" 300000
+          New-RandomFile "$m\S01\ep2 boundary.mkv" 5767168      # ends exactly on a chunk boundary
+          New-RandomFile "$m\S01\big.mkv" 25000000
+          New-RandomFile "$m\S01\extras\zero.txt" 0
+          New-RandomFile "$m\S01\extras\épisode ü 日本.txt" 1234
+          New-Item -ItemType Directory -Force "$m\empty folder" | Out-Null
+          $r = "$env:RUNNER_TEMP\real data"
+          New-RandomFile "$r\folder\a.bin" 1000
+          New-RandomFile "$r\folder\sub dir\b.bin" 12000000
+          New-RandomFile "$r\single file.bin" 2000000
+
+      - name: Offline test against mock server (decrypt + verify every byte)
+        run: |
+          $data = "$env:RUNNER_TEMP\mock data\My Show"
+          $stop = "$env:RUNNER_TEMP\stop"
+          $p = Start-Process python -ArgumentList "test\mock_server.py `"$data`" `"$stop`" s3cret" -PassThru -NoNewWindow `
+               -RedirectStandardOutput mock.out -RedirectStandardError mock.err
+          for ($i = 0; $i -lt 50 -and -not (Select-String -Path mock.out -Pattern 'mock ready' -Quiet -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 200 }
+          $env:TRANSFERIT_API = 'http://127.0.0.1:8765/'
+          $env:TRANSFERIT_WS_SCHEME = 'ws'
+          & $env:PS_EXE -NoProfile -ExecutionPolicy Bypass -File .\transferit-up.ps1 $data -Password s3cret -Sender test@example.com -Expiry 1h -Message 'hé' -NoClipboard
+          $scriptExit = $LASTEXITCODE
+          New-Item $stop | Out-Null
+          $p.WaitForExit(30000) | Out-Null
+          Get-Content mock.out, mock.err
+          if ($scriptExit -ne 0) { throw "script exited $scriptExit" }
+          if ($p.ExitCode -ne 0) { throw "mock verification failed" }
+
+      - name: Real upload to transfer.it + download back + compare
+        run: |
+          function Hashes($dir) {
+            Get-ChildItem -LiteralPath $dir -Recurse -File | ForEach-Object {
+              [pscustomobject]@{ Name = $_.Name; Size = $_.Length; Hash = (Get-FileHash -LiteralPath $_.FullName).Hash } } | Sort-Object Name
+          }
+          function Test-RoundTrip($src, [string[]]$extra, $pw) {
+            Write-Host "`n=== upload $src $extra" -ForegroundColor Cyan
+            $out = & $env:PS_EXE -NoProfile -ExecutionPolicy Bypass -File .\transferit-up.ps1 $src @extra 2>&1
+            $out | ForEach-Object { "$_" }
+            if ($LASTEXITCODE -ne 0) { throw "script exited $LASTEXITCODE" }
+            $link = ($out | Select-String -Pattern 'https://transfer\.it/t/[A-Za-z0-9_-]{12}' | Select-Object -Last 1).Matches[0].Value
+            if (-not $link) { throw "no link in output" }
+            Write-Host "link: $link"
+            transferit info $link
+            $dest = Join-Path $env:RUNNER_TEMP ("dl-" + [guid]::NewGuid())
+            $dlArgs = @('download', $link, '-o', $dest)
+            if ($pw) { $dlArgs += '-p', $pw }
+            transferit @dlArgs
+            if ($LASTEXITCODE -ne 0) { throw "download failed" }
+            $a = Hashes $src; $b = Hashes $dest
+            $a | Format-Table | Out-String | Write-Host
+            if (Compare-Object $a $b -Property Name, Size, Hash) { $b | Format-Table | Out-String | Write-Host; throw "MISMATCH for $src" }
+            Write-Host "OK: downloaded files identical" -ForegroundColor Green
+          }
+          $r = "$env:RUNNER_TEMP\real data"
+          Test-RoundTrip "$r\single file.bin" @('-NoClipboard') $null
+          Test-RoundTrip "$r\folder" @('-Expiry', '1h', '-Password', 'pw123', '-Sender', 'noreply@example.com', '-Title', 'transferit-up CI test', '-NoClipboard') 'pw123'
+          # clipboard path (may warn on a headless runner, must not fail)
+          Test-RoundTrip "$r\single file.bin" @() $null
